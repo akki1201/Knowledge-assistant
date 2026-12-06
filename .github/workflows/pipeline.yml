@@ -1,0 +1,178 @@
+name: Pipeline
+
+# Pull requests: run the tests only.
+# Pushes to main: run the tests, then build images, deploy to the server and smoke-test it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}   # never cancel a deploy half way
+
+env:
+  PYTHON_VERSION: "3.12"
+  NODE_VERSION: "20"
+
+jobs:
+  # ------------------------------------------------------------------ CI
+  backend-tests:
+    name: Backend tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: assistant
+          POSTGRES_PASSWORD: assistant
+          POSTGRES_DB: assistant
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U assistant"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      SECRET_KEY: ci-only-not-a-real-secret-0123456789abcdef
+      DEBUG: "True"
+      DATABASE_URL: postgres://assistant:assistant@127.0.0.1:5432/assistant
+      REDIS_URL: redis://127.0.0.1:6379/0
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Fail if a model change has no migration
+        run: python manage.py makemigrations --check --dry-run
+      - name: Run tests
+        run: pytest -q
+
+  frontend-build:
+    name: Frontend build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
+
+  # ------------------------------------------------------------------ CD
+  build-and-push:
+    name: Build and push images
+    needs: [backend-tests, frontend-build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      owner: ${{ steps.meta.outputs.owner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lowercase the owner (registry names must be lowercase)
+        id: meta
+        run: echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/knowledge-assistant-backend:${{ github.sha }}
+            ghcr.io/${{ steps.meta.outputs.owner }}/knowledge-assistant-backend:latest
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: frontend
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/knowledge-assistant-frontend:${{ github.sha }}
+            ghcr.io/${{ steps.meta.outputs.owner }}/knowledge-assistant-frontend:latest
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+  deploy:
+    name: Deploy to production
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: production        # add required reviewers to this environment for a manual approval step
+    permissions:
+      contents: read
+      packages: read
+    env:
+      DEPLOY_DIR: /opt/knowledge-assistant
+      SSH_USER: ${{ secrets.SSH_USER }}
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure SSH
+        env:
+          SSH_KEY: ${{ secrets.SSH_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts
+
+      - name: Upload deploy files
+        run: |
+          scp -i ~/.ssh/deploy_key -o BatchMode=yes \
+            deploy/docker-compose.prod.yml deploy/remote-deploy.sh \
+            "$SSH_USER@$SSH_HOST:$DEPLOY_DIR/"
+
+      - name: Run the deploy script on the server
+        env:
+          OWNER: ${{ needs.build-and-push.outputs.owner }}
+          TAG: ${{ github.sha }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | ssh -i ~/.ssh/deploy_key -o BatchMode=yes "$SSH_USER@$SSH_HOST" \
+            "bash $DEPLOY_DIR/remote-deploy.sh '$TAG' '$OWNER' '$REGISTRY_USER'"
+
+      - name: Smoke test the live site
+        env:
+          DOMAIN: ${{ secrets.DOMAIN }}
+        run: |
+          for attempt in $(seq 1 12); do
+            if curl -fsS "https://$DOMAIN/api/health/" && curl -fsS "https://$DOMAIN/" | grep -q 'id="root"'; then
+              echo "Smoke test passed"
+              exit 0
+            fi
+            echo "Attempt $attempt failed, retrying in 10 seconds..."
+            sleep 10
+          done
+          echo "Smoke test FAILED"
+          exit 1
